@@ -1,164 +1,84 @@
-//! SigmaOS-recovery-boot — CLI over the persistent boot store.
-//!
-//! Commands:
-//!   boot add <id> <name> [kind] [detail]
-//!   boot list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_RECOVERY_BOOT_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/recovery-boot.db`.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-recovery-boot — failed-boot diagnosis tool.
 
-use std::path::PathBuf;
+use recovery_boot as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use recovery_boot::{Boot, Event, RecoveryBoot};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-recovery-boot: {msg}");
-    ExitCode::FAILURE
-}
 
 fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-recovery-boot [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 boot add <id> <name> [kind] [detail]\n\
-         \x20 boot list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
+    eprintln!("usage: sigmaos-recovery-boot <cmd> [args]");
+    eprintln!("  boots                list journal boots");
+    eprintln!("  prev-errors [boot]   errors from a previous boot (default -1)");
+    eprintln!("  health               analyze previous boot + current state");
+    eprintln!("  plan                 recovery plan for previous boot");
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_RECOVERY_BOOT_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/recovery-boot.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/recovery-boot.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("recovery-boot.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match RecoveryBoot::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "boot" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_boot(Boot {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match args[1].as_str() {
+        "boots" => {
+            let out = std::process::Command::new(
+                std::env::var("SIGMAOS_JOURNALCTL").unwrap_or_else(|_| "journalctl".into()),
+            )
+            .args(["--list-boots", "--no-pager"])
+            .output();
+            match out {
+                Ok(o) => {
+                    print!("{}", String::from_utf8_lossy(&o.stdout));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
                 }
             }
-            Some("list") => {
-                for it in store.boots() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "prev-errors" => {
+            let boot = args.get(2).map(String::as_str).unwrap_or("-1");
+            let out = std::process::Command::new(
+                std::env::var("SIGMAOS_JOURNALCTL").unwrap_or_else(|_| "journalctl".into()),
+            )
+            .args(["-b", boot, "-p", "err", "--no-pager"])
+            .output();
+            match out {
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let errs = lib::extract_errors(&text);
+                    for e in &errs {
+                        println!("[{}] {}", e.category.label(), e.line);
+                    }
+                    eprintln!("{} error lines", errs.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "health" | "plan" => {
+            let h = lib::analyze_previous();
+            if args[1] == "health" {
+                if let Some(b) = &h.boot {
+                    println!("previous boot: {b}");
+                } else {
+                    println!("previous boot: (none)");
+                }
+                println!("system state: {}", h.system_state.as_deref().unwrap_or("?"));
+                println!("severity: {}", h.severity);
+                println!("error lines: {}", h.errors.len());
+                println!("failed units: {}", h.failed_units.len());
+                println!("unhealthy: {}", h.unhealthy());
+            } else {
+                for p in lib::recovery_plan(&h) {
+                    println!("- {p}");
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("boots: {}", store.boot_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

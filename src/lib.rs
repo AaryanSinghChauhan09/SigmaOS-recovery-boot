@@ -1,178 +1,275 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-recovery-boot: recovery boot component model.
+//! recovery-boot — failed-boot diagnosis and recovery planning.
 //!
-//! Real implementation: boots, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation inspired by `journalctl -b -1`,
+//! `systemctl --failed`, and Debian/Ubuntu "previous boot failed"
+//! recovery flows:
+//! - Parse `journalctl --list-boots` → boot table.
+//! - Collect errors from the previous boot (`journalctl -b -1 -p err`).
+//! - Classify failure severity: kernel panic signature, failed units,
+//!   fsck errors, out-of-space, service crash loops.
+//! - Emit a recovery plan (reboot to previous kernel, fsck, drop to
+//!   rescue.target, check specific units).
+//!
+//! Env: SIGMAOS_JOURNALCTL (default "journalctl"),
+//!      SIGMAOS_SYSTEMCTL (default "systemctl").
 
-use std::collections::BTreeMap;
 use std::fmt;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn journalctl() -> String {
+    std::env::var("SIGMAOS_JOURNALCTL").unwrap_or_else(|_| "journalctl".into())
+}
+fn systemctl() -> String {
+    std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into())
+}
+
+fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// One row of `journalctl --list-boots`.
+#[derive(Debug, Clone)]
 pub struct Boot {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+    /// 0 = current, -1 = previous, etc.
+    pub idx: i64,
+    pub boot_id: String,
+    pub first: String,
+    pub last: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum RecoveryBootError {
-    EmptyBootName,
-    DuplicateBoot(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for RecoveryBootError {
+impl fmt::Display for Boot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBootName => write!(f, "boot name must not be empty"),
-            Self::DuplicateBoot(id) => write!(f, "duplicate boot {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+        write!(
+            f,
+            "{:+} {} {} → {}",
+            self.idx,
+            &self.boot_id[..8.min(self.boot_id.len())],
+            self.first,
+            self.last
+        )
     }
 }
 
-impl std::error::Error for RecoveryBootError {}
-
-pub struct RecoveryBoot {
-    pub name: String,
-    boots: BTreeMap<String, Boot>,
-    events: BTreeMap<String, Event>,
-}
-
-impl RecoveryBoot {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            boots: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Parse `journalctl --list-boots` output.
+/// Format: ` IDX BOOT_ID FIRST LAST` where FIRST/LAST are
+/// "Day YYYY-MM-DD HH:MM:SS TZ".
+pub fn parse_list_boots(text: &str) -> Vec<Boot> {
+    let mut out = vec![];
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("IDX") {
+            continue;
         }
-    }
-
-    pub fn add_boot(&mut self, item: Boot) -> Result<(), RecoveryBootError> {
-        if item.name.trim().is_empty() {
-            return Err(RecoveryBootError::EmptyBootName);
-        }
-        let id = item.id.clone();
-        if self.boots.contains_key(&id) {
-            return Err(RecoveryBootError::DuplicateBoot(id.clone()));
-        }
-        self.boots.insert(id, item);
-        Ok(())
-    }
-
-    pub fn boot_count(&self) -> usize {
-        self.boots.len()
-    }
-
-    pub fn get_boot(&self, id: &str) -> Option<&Boot> {
-        self.boots.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), RecoveryBootError> {
-        if event.subject.trim().is_empty() {
-            return Err(RecoveryBootError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn boots(&self) -> impl Iterator<Item = &Boot> {
-        self.boots.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.boots.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, RecoveryBootError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(RecoveryBootError::Io(e)),
+        let mut it = t.split_whitespace();
+        let (Some(idx), Some(id)) = (it.next(), it.next()) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || RecoveryBootError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_boot(Boot {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
+        let Ok(idx) = idx.parse::<i64>() else {
+            continue;
+        };
+        // timestamp is 4 tokens per side: "Mon 2026-12-08 09:37:17 IST"
+        let toks: Vec<&str> = it.collect();
+        if toks.len() < 8 {
+            continue;
         }
-        Ok(store)
+        let first = toks[..4].join(" ");
+        let last = toks[4..8].join(" ");
+        out.push(Boot {
+            idx,
+            boot_id: id.to_string(),
+            first,
+            last,
+        });
+    }
+    out
+}
+
+/// An error/warning line extracted from a boot's journal.
+#[derive(Debug, Clone)]
+pub struct JournalError {
+    /// raw line
+    pub line: String,
+    /// matched failure category
+    pub category: FailureCategory,
+}
+
+/// Failure categories we recognize (boot-recovery heuristics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FailureCategory {
+    /// kernel panic / BUG /Oops
+    KernelPanic,
+    /// fsck / filesystem errors
+    Fsck,
+    /// out of space / read-only remount
+    DiskSpace,
+    /// systemd unit failed
+    UnitFailed,
+    /// coredump
+    Coredump,
+    /// mount failures
+    Mount,
+    /// generic error
+    Other,
+}
+
+impl FailureCategory {
+    pub fn severity(&self) -> u8 {
+        match self {
+            Self::KernelPanic => 5,
+            Self::DiskSpace => 4,
+            Self::Fsck => 4,
+            Self::Mount => 3,
+            Self::UnitFailed => 2,
+            Self::Coredump => 1,
+            Self::Other => 1,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::KernelPanic => "kernel panic",
+            Self::Fsck => "filesystem check",
+            Self::DiskSpace => "disk space",
+            Self::UnitFailed => "unit failure",
+            Self::Coredump => "coredump",
+            Self::Mount => "mount failure",
+            Self::Other => "error",
+        }
+    }
+}
+
+/// Classify a journal line into a failure category.
+pub fn classify(line: &str) -> FailureCategory {
+    let l = line.to_lowercase();
+    if l.contains("kernel panic")
+        || l.contains("bug:")
+        || l.contains("oops")
+        || l.contains("unable to handle kernel")
+    {
+        FailureCategory::KernelPanic
+    } else if l.contains("fsck") || l.contains("filesystem errors") || l.contains("superblock") {
+        FailureCategory::Fsck
+    } else if l.contains("no space left")
+        || l.contains("read-only file system")
+        || l.contains("remounting filesystem read-only")
+    {
+        FailureCategory::DiskSpace
+    } else if l.contains("failed to mount") || l.contains("mount error") {
+        FailureCategory::Mount
+    } else if l.contains("coredump") {
+        FailureCategory::Coredump
+    } else if l.contains("failed") || l.contains("failure") {
+        FailureCategory::UnitFailed
+    } else {
+        FailureCategory::Other
+    }
+}
+
+/// Extract error lines from journal text (already filtered by -p err).
+pub fn extract_errors(text: &str) -> Vec<JournalError> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| JournalError {
+            category: classify(l),
+            line: l.to_string(),
+        })
+        .collect()
+}
+
+/// Boot health assessment.
+#[derive(Debug, Clone)]
+pub struct BootHealth {
+    pub boot: Option<Boot>,
+    pub errors: Vec<JournalError>,
+    pub failed_units: Vec<String>,
+    pub system_state: Option<String>,
+    /// worst severity seen (0 = clean)
+    pub severity: u8,
+}
+
+impl BootHealth {
+    /// Whether the previous boot looks unhealthy.
+    pub fn unhealthy(&self) -> bool {
+        self.severity >= 3 || (!self.failed_units.is_empty() && self.severity >= 2)
+    }
+}
+
+/// Recovery recommendations derived from findings.
+pub fn recovery_plan(h: &BootHealth) -> Vec<String> {
+    let mut plan = vec![];
+    let has = |c: FailureCategory| h.errors.iter().any(|e| e.category == c);
+    if has(FailureCategory::KernelPanic) {
+        plan.push("boot previous kernel via bootloader menu".into());
+        plan.push("collect kdump/pstore if available".into());
+    }
+    if has(FailureCategory::Fsck) {
+        plan.push("run fsck on affected filesystems from live media".into());
+    }
+    if has(FailureCategory::DiskSpace) {
+        plan.push("free disk space; check for runaway logs in /var".into());
+    }
+    if has(FailureCategory::Mount) {
+        plan.push("inspect /etc/fstab and mount units".into());
+    }
+    if !h.failed_units.is_empty() {
+        plan.push(format!(
+            "investigate failed units: {}",
+            h.failed_units.join(", ")
+        ));
+    }
+    if plan.is_empty() && h.unhealthy() {
+        plan.push("review journalctl -b -1 for details".into());
+        plan.push("consider booting rescue.target or emergency.target".into());
+    }
+    if plan.is_empty() {
+        plan.push("no recovery actions indicated".into());
+    }
+    plan
+}
+
+/// Live analysis: previous boot errors + current failed units + state.
+pub fn analyze_previous() -> BootHealth {
+    let boots = run(&journalctl(), &["--list-boots", "--no-pager"])
+        .map(|t| parse_list_boots(&t))
+        .unwrap_or_default();
+    let prev = boots.iter().find(|b| b.idx == -1).cloned();
+    let errors = run(&journalctl(), &["-b", "-1", "-p", "err", "--no-pager"])
+        .map(|t| extract_errors(&t))
+        .unwrap_or_default();
+    let failed_units = run(&systemctl(), &["--failed", "--no-legend", "--no-pager"])
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let mut it = l.split_whitespace();
+                    let first = it.next()?;
+                    // lines look like "● unit.service ..." — skip marker
+                    let name = if first == "●" { it.next()? } else { first };
+                    Some(name.trim_end_matches('.').to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // is-system-running exits nonzero on degraded — capture stdout anyway
+    let system_state = Command::new(systemctl())
+        .arg("is-system-running")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let severity = errors
+        .iter()
+        .map(|e| e.category.severity())
+        .max()
+        .unwrap_or(0);
+    BootHealth {
+        boot: prev,
+        errors,
+        failed_units,
+        system_state,
+        severity,
     }
 }
 
@@ -180,61 +277,76 @@ impl RecoveryBoot {
 mod tests {
     use super::*;
 
-    fn sample_boot(id: &str, name: &str) -> Boot {
-        Boot {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn list_boots_parse() {
+        let t = " 0 70a15bb691dc40c086d937dc42fd062b Thu 2026-10-15 21:28:12 IST Tue 2026-12-08 09:37:17 IST\n -1 560e42a313744a65944c676edc9e7e5a Thu 2026-10-15 21:28:12 IST Tue 2026-12-08 07:34:12 IST\n";
+        let b = parse_list_boots(t);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].idx, 0);
+        assert_eq!(b[1].idx, -1);
+        assert_eq!(b[0].boot_id.len(), 32);
+        assert!(b[0].last.contains("2026-12-08"));
     }
 
     #[test]
-    fn test_create() {
-        let m = RecoveryBoot::new("RecoveryBoot");
-        assert_eq!(m.name, "RecoveryBoot");
-        assert_eq!(m.boot_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn classify_categories() {
+        assert_eq!(
+            classify("kernel: Kernel panic - not syncing"),
+            FailureCategory::KernelPanic
+        );
+        assert_eq!(classify("fsck.ext4: error"), FailureCategory::Fsck);
+        assert_eq!(
+            classify("No space left on device"),
+            FailureCategory::DiskSpace
+        );
+        assert_eq!(
+            classify("systemd[1]: cron.service: Failed with result 'exit-code'"),
+            FailureCategory::UnitFailed
+        );
+        assert_eq!(classify("random info line"), FailureCategory::Other);
     }
 
     #[test]
-    fn test_add_boot() {
-        let mut m = RecoveryBoot::new("RecoveryBoot");
-        m.add_boot(sample_boot("a1", "Alpha")).unwrap();
-        assert_eq!(m.boot_count(), 1);
-        assert!(m.get_boot("a1").is_some());
+    fn severity_ordering() {
+        assert!(FailureCategory::KernelPanic.severity() > FailureCategory::UnitFailed.severity());
+        assert!(FailureCategory::DiskSpace.severity() > FailureCategory::Coredump.severity());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = RecoveryBoot::new("RecoveryBoot");
-        assert!(m.add_boot(sample_boot("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = RecoveryBoot::new("RecoveryBoot");
-        m.add_boot(sample_boot("x", "One")).unwrap();
-        assert!(m.add_boot(sample_boot("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = RecoveryBoot::new("RecoveryBoot");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn plan_for_kernel_panic() {
+        let h = BootHealth {
+            boot: None,
+            errors: vec![JournalError {
+                line: "kernel panic".into(),
+                category: FailureCategory::KernelPanic,
+            }],
+            failed_units: vec![],
+            system_state: None,
+            severity: 5,
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
+        let plan = recovery_plan(&h);
+        assert!(plan.iter().any(|p| p.contains("previous kernel")));
+        assert!(h.unhealthy());
+    }
+
+    #[test]
+    fn plan_clean() {
+        let h = BootHealth {
+            boot: None,
+            errors: vec![],
+            failed_units: vec![],
+            system_state: Some("running".into()),
+            severity: 0,
         };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        assert!(!h.unhealthy());
+        let plan = recovery_plan(&h);
+        assert!(plan.iter().any(|p| p.contains("no recovery")));
+    }
+
+    #[test]
+    fn extract_errors_filters() {
+        let t = "line one\n\nline two\n";
+        let e = extract_errors(t);
+        assert_eq!(e.len(), 2);
     }
 }
