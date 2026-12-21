@@ -7,7 +7,7 @@ description = "recovery-boot — failed-boot diagnosis and recovery planning"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-recovery-boot"]
 depends_on = []
 
 [maturity]
