@@ -3,7 +3,7 @@ name = "SigmaOS-recovery-boot"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "recovery boot component"
+description = "recovery-boot — failed-boot diagnosis and recovery planning"
 upstream = []
 
 [contract]
