@@ -1,6 +1,6 @@
 # SigmaOS-recovery-boot
 
-- **Description:** recovery boot component
+- **Description:** recovery-boot — failed-boot diagnosis and recovery planning
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~438 non-empty LOC
 - **Tests:** `tests/` present
