@@ -4,7 +4,7 @@ recovery boot component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-recovery-boot`
 - **Maturity:** Implemented
 - **Language:** rust
 
