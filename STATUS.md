@@ -63,6 +63,14 @@ Architectural and reliability patterns inspired by mature open-source components
 2. Add QEMU/OVMF hardware-in-the-loop and fault-injection tests covering corrupted metadata and partial-write recovery.
 3. Integrate cleanly with `SigmaOS-system` and `SigmaOS-ISO` boot profiles for end-to-end verified boot.
 
+### Debian-Track Readiness (Debian/Mint-style stability)
+
+1. **Recovery parity** — Debian d-i rescue mode and the live image's
+   failsafe boot entries are the reference; keep recovery entry points
+   consistent across BIOS and UEFI media.
+2. **Verification** — recovery boot paths should be smoke-tested in the
+   Debian live image QEMU coverage.
+
 <!-- sigmaos-whats-next:begin -->
 
 ## What's next
