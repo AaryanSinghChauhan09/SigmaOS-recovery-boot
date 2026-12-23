@@ -3,7 +3,7 @@ name = "SigmaOS-recovery-boot"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "recovery-boot — failed-boot diagnosis and recovery planning"
+description = "Failed-boot diagnosis and recovery planning"
 license = "GPL-3.0-or-later"
 upstream = []
 
